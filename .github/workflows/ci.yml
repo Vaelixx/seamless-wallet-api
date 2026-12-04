@@ -44,6 +44,6 @@ jobs:
           LOG_LEVEL: silent
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/seamless_wallet_ci
           JWT_SECRET: ci-jwt-secret-with-at-least-32-characters-entropy
-          ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef
+          ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
           ADMIN_API_KEY: ci-admin-metrics-key-with-32-chars-minimum
         run: npm run simulate
