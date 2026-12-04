@@ -1,0 +1,283 @@
+{
+  "info": {
+    "_postman_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+    "name": "Seamless Wallet API (Auto-HMAC Signed)",
+    "description": "Complete Postman Collection v2.1 for the Multi-Currency Seamless Wallet API. Collection-level Pre-request Script automatically computes X-Timestamp and X-Signature (HMAC-SHA256) using CryptoJS.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "base_url", "value": "http://localhost:3000" },
+    { "key": "user_id", "value": "00000000-0000-4000-8000-000000000001" },
+    { "key": "app_id", "value": "00000000-0000-4000-8000-000000000003" },
+    { "key": "app_secret", "value": "paste-APP_SECRET-from-your-dotenv-file" },
+    { "key": "currency", "value": "EUR" },
+    { "key": "session_token", "value": "" },
+    { "key": "last_debit_tx_id", "value": "" },
+    { "key": "last_hold_tx_id", "value": "" }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Generate deterministic per-request UUID once so body signing and wire payload match byte-for-byte.",
+          "pm.variables.set('tx_id', pm.variables.replaceIn('{{$guid}}'));",
+          "",
+          "const timestamp = Math.floor(Date.now() / 1000).toString();",
+          "const method = pm.request.method.toUpperCase();",
+          "const rawTemplate = (method === 'GET' || method === 'HEAD' || !pm.request.body || !pm.request.body.raw)",
+          "  ? ''",
+          "  : pm.request.body.raw;",
+          "const resolvedBody = pm.variables.replaceIn(rawTemplate);",
+          "",
+          "const appId = pm.collectionVariables.get('app_id') || '';",
+          "const appSecret = pm.collectionVariables.get('app_secret') || '';",
+          "const signature = CryptoJS.HmacSHA256(`${timestamp}.${resolvedBody}`, appSecret).toString(CryptoJS.enc.Hex);",
+          "",
+          "pm.request.headers.upsert({ key: 'X-App-Id', value: appId });",
+          "pm.request.headers.upsert({ key: 'X-Timestamp', value: timestamp });",
+          "pm.request.headers.upsert({ key: 'X-Signature', value: signature });"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Create Session (Saves session_token)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const json = pm.response.json();",
+              "if (json && json.success && json.data && json.data.token) {",
+              "  pm.collectionVariables.set('session_token', json.data.token);",
+              "}"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"user_id\": \"{{user_id}}\",\n  \"app_id\": \"{{app_id}}\",\n  \"currency\": \"{{currency}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/v1/sessions",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "sessions"]
+        }
+      }
+    },
+    {
+      "name": "2. Get Balance",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{session_token}}" }],
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/balance?currency={{currency}}",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "balance"],
+          "query": [{ "key": "currency", "value": "{{currency}}" }]
+        }
+      }
+    },
+    {
+      "name": "3. Get Wallet Summary",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{session_token}}" }],
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/summary",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "summary"]
+        }
+      }
+    },
+    {
+      "name": "4. List Transactions (Paginated)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{session_token}}" }],
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/transactions?limit=20",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "transactions"],
+          "query": [{ "key": "limit", "value": "20" }]
+        }
+      }
+    },
+    {
+      "name": "5. Export Ledger (CSV)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{session_token}}" }],
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/transactions/export?format=csv",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "transactions", "export"],
+          "query": [{ "key": "format", "value": "csv" }]
+        }
+      }
+    },
+    {
+      "name": "6. Export Ledger (JSON)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{session_token}}" }],
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/transactions/export?format=json",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "transactions", "export"],
+          "query": [{ "key": "format", "value": "json" }]
+        }
+      }
+    },
+    {
+      "name": "7. Debit Wallet (Saves last_debit_tx_id)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const json = pm.response.json();",
+              "if (json && json.success && json.data && json.data.transaction_id) {",
+              "  pm.collectionVariables.set('last_debit_tx_id', json.data.transaction_id);",
+              "}"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{session_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction_id\": \"{{tx_id}}\",\n  \"amount\": 1500,\n  \"currency\": \"{{currency}}\",\n  \"metadata\": {\n    \"orderId\": \"ord_123\",\n    \"description\": \"Pro Plan\"\n  }\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/debit",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "debit"]
+        }
+      }
+    },
+    {
+      "name": "8. Credit Wallet",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{session_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction_id\": \"{{tx_id}}\",\n  \"amount\": 2500,\n  \"currency\": \"{{currency}}\",\n  \"metadata\": {\n    \"source\": \"reward_bonus\"\n  }\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/credit",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "credit"]
+        }
+      }
+    },
+    {
+      "name": "9. Rollback Previous Debit",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{session_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction_id\": \"{{tx_id}}\",\n  \"original_transaction_id\": \"{{last_debit_tx_id}}\",\n  \"currency\": \"{{currency}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/rollback",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "rollback"]
+        }
+      }
+    },
+    {
+      "name": "10. Hold Funds (Saves last_hold_tx_id)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const json = pm.response.json();",
+              "if (json && json.success && json.data && json.data.transaction_id) {",
+              "  pm.collectionVariables.set('last_hold_tx_id', json.data.transaction_id);",
+              "}"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{session_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction_id\": \"{{tx_id}}\",\n  \"amount\": 2000,\n  \"currency\": \"{{currency}}\",\n  \"metadata\": {\n    \"reservationId\": \"res_789\"\n  }\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/hold",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "hold"]
+        }
+      }
+    },
+    {
+      "name": "11. Capture Hold",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{session_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction_id\": \"{{tx_id}}\",\n  \"hold_transaction_id\": \"{{last_hold_tx_id}}\",\n  \"currency\": \"{{currency}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/capture",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "capture"]
+        }
+      }
+    },
+    {
+      "name": "12. Release Hold",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{session_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"transaction_id\": \"{{tx_id}}\",\n  \"hold_transaction_id\": \"{{last_hold_tx_id}}\",\n  \"currency\": \"{{currency}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/v1/wallet/release",
+          "host": ["{{base_url}}"],
+          "path": ["api", "v1", "wallet", "release"]
+        }
+      }
+    }
+  ]
+}

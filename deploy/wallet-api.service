@@ -1,0 +1,27 @@
+[Unit]
+Description=Seamless Wallet API (Unified Balance Layer)
+After=network.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wallet
+Group=wallet
+WorkingDirectory=/opt/seamless-wallet-api
+EnvironmentFile=/opt/seamless-wallet-api/.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/seamless-wallet-api/dist/src/server.js
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# Hardened Linux sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/seamless-wallet-api/logs
+
+[Install]
+WantedBy=multi-user.target

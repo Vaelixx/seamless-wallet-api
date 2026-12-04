@@ -1,0 +1,183 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum WalletStatus {
+  ACTIVE
+  FROZEN
+
+  @@map("wallet_status")
+}
+
+enum TransactionType {
+  DEBIT
+  CREDIT
+  ROLLBACK
+  HOLD
+  CAPTURE
+  RELEASE
+
+  @@map("transaction_type")
+}
+
+enum TransactionStatus {
+  COMPLETED
+  NO_OP
+
+  @@map("transaction_status")
+}
+
+enum AuditAction {
+  APP_CREATED
+  SECRET_ROTATED
+  WALLET_STATUS_CHANGED
+  RECONCILIATION_RUN
+
+  @@map("audit_action")
+}
+
+model User {
+  id        String    @id @default(uuid()) @db.Uuid
+  email     String    @unique
+  isActive  Boolean   @default(true) @map("is_active")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  wallets   Wallet[]
+  sessions  Session[]
+
+  @@map("users")
+}
+
+model Wallet {
+  id                String            @id @default(uuid()) @db.Uuid
+  userId            String            @map("user_id") @db.Uuid
+  balance           BigInt            @default(0)
+  heldBalance       BigInt            @default(0) @map("held_balance")
+  currency          String            @db.VarChar(16)
+  status            WalletStatus      @default(ACTIVE)
+  isSandbox         Boolean           @default(false) @map("is_sandbox")
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user              User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  sessions          Session[]
+  transactions      Transaction[]
+  webhookDeliveries WebhookDelivery[]
+
+  @@unique([userId, currency])
+  @@index([userId])
+  @@map("wallets")
+}
+
+model App {
+  id                   String            @id @default(uuid()) @db.Uuid
+  name                 String
+  secretKey            String            @map("secret_key")
+  isActive             Boolean           @default(true) @map("is_active")
+  isSandbox            Boolean           @default(false) @map("is_sandbox")
+  scopes               String[]          @default(["wallet:read", "wallet:debit", "wallet:credit", "wallet:rollback", "wallet:hold", "wallet:batch"])
+  allowedIps           String[]          @default([]) @map("allowed_ips")
+  maxTransactionAmount BigInt?           @map("max_transaction_amount")
+  dailySpendLimit      BigInt?           @map("daily_spend_limit")
+  webhookUrl           String?           @map("webhook_url")
+  createdAt            DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  sessions             Session[]
+  transactions         Transaction[]
+  webhookDeliveries    WebhookDelivery[]
+
+  @@map("apps")
+}
+
+model Session {
+  id           String        @id @default(uuid()) @db.Uuid
+  tokenHash    String        @unique @map("token_hash") @db.VarChar(64)
+  userId       String        @map("user_id") @db.Uuid
+  walletId     String        @map("wallet_id") @db.Uuid
+  appId        String        @map("app_id") @db.Uuid
+  expiresAt    DateTime      @map("expires_at") @db.Timestamptz(6)
+  revokedAt    DateTime?     @map("revoked_at") @db.Timestamptz(6)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  wallet       Wallet        @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  app          App           @relation(fields: [appId], references: [id], onDelete: Restrict)
+  transactions Transaction[]
+
+  @@index([userId, appId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model Transaction {
+  id                    String            @id @default(uuid()) @db.Uuid
+  transactionId         String            @unique @map("transaction_id") @db.Uuid
+  originalTransactionId String?           @unique @map("original_transaction_id") @db.Uuid
+  requestHash           String?           @map("request_hash") @db.VarChar(64)
+  walletId              String            @map("wallet_id") @db.Uuid
+  appId                 String            @map("app_id") @db.Uuid
+  sessionId             String?           @map("session_id") @db.Uuid
+  type                  TransactionType
+  status                TransactionStatus @default(COMPLETED)
+  amount                BigInt
+  balanceBefore         BigInt            @map("balance_before")
+  balanceAfter          BigInt            @map("balance_after")
+  heldBalanceBefore     BigInt            @default(0) @map("held_balance_before")
+  heldBalanceAfter      BigInt            @default(0) @map("held_balance_after")
+  currency              String            @db.VarChar(16)
+  metadata              Json?
+  expiresAt             DateTime?         @map("expires_at") @db.Timestamptz(6)
+  createdAt             DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  wallet                Wallet            @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  app                   App               @relation(fields: [appId], references: [id], onDelete: Restrict)
+  session               Session?          @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  @@index([walletId, createdAt(sort: Desc)])
+  @@index([appId, createdAt(sort: Desc)])
+  @@index([appId, type, createdAt])
+  @@index([type, expiresAt])
+  @@map("transactions")
+}
+
+model WebhookDelivery {
+  id            String   @id @default(uuid()) @db.Uuid
+  appId         String   @map("app_id") @db.Uuid
+  walletId      String   @map("wallet_id") @db.Uuid
+  transactionId String   @map("transaction_id") @db.Uuid
+  event         String   @db.VarChar(64)
+  targetUrl     String   @map("target_url")
+  statusCode    Int?     @map("status_code")
+  delivered     Boolean
+  attempts      Int
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  app           App      @relation(fields: [appId], references: [id], onDelete: Restrict)
+  wallet        Wallet   @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  @@index([walletId, createdAt(sort: Desc)])
+  @@index([appId, createdAt(sort: Desc)])
+  @@map("webhook_deliveries")
+}
+
+model AuditLog {
+  id         String      @id @default(uuid()) @db.Uuid
+  action     AuditAction
+  actor      String
+  targetType String      @map("target_type")
+  targetId   String      @map("target_id")
+  details    Json
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+  @@index([targetType, targetId])
+  @@map("audit_logs")
+}
