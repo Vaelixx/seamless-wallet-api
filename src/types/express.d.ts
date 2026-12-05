@@ -8,6 +8,7 @@ export type AppScope =
   | 'wallet:rollback'
   | 'wallet:hold'
   | 'wallet:batch'
+  | 'wallet:transfer'
   | '*';
 
 export type AuthenticatedApp = Pick<App, 'id' | 'name' | 'isActive' | 'isSandbox' | 'scopes'>;

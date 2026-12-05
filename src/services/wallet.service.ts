@@ -24,6 +24,8 @@ interface LockedWalletRow {
   currency: string;
   status: WalletStatus;
   is_sandbox: boolean;
+  max_transaction_amount?: bigint | null;
+  daily_spend_limit?: bigint | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -55,8 +57,23 @@ export interface DebitOrCreditInput extends MutationContext {
 export interface HoldResolutionInput extends MutationContext {
   transactionId: string;
   holdTransactionId: string;
+  amount?: bigint | undefined;
   currency?: string | undefined;
   metadata?: Record<string, unknown> | undefined;
+}
+
+export interface TransferInput extends MutationContext {
+  transactionId: string;
+  destinationWalletId: string;
+  amount: bigint;
+  currency?: string | undefined;
+  metadata?: Record<string, unknown> | undefined;
+}
+
+export interface TransferResponse {
+  transaction_id: string;
+  source: TransactionResponse;
+  destination: TransactionResponse;
 }
 
 export interface RollbackInput extends MutationContext {
@@ -260,7 +277,94 @@ async function lockWalletForUpdate(
     currency: wallet.currency,
     status: wallet.status,
     isSandbox,
+    maxTransactionAmount:
+      wallet.max_transaction_amount != null
+        ? typeof wallet.max_transaction_amount === 'bigint'
+          ? wallet.max_transaction_amount
+          : BigInt(wallet.max_transaction_amount)
+        : null,
+    dailySpendLimit:
+      wallet.daily_spend_limit != null
+        ? typeof wallet.daily_spend_limit === 'bigint'
+          ? wallet.daily_spend_limit
+          : BigInt(wallet.daily_spend_limit)
+        : null,
   };
+}
+
+async function enforceWalletSpendingLimits(
+  tx: Prisma.TransactionClient,
+  wallet: {
+    id: string;
+    maxTransactionAmount: bigint | null;
+    dailySpendLimit: bigint | null;
+  },
+  totalRequestedSpend: bigint,
+  perItemAmounts: readonly bigint[] = [totalRequestedSpend],
+): Promise<void> {
+  if (wallet.maxTransactionAmount !== null) {
+    for (const itemAmt of perItemAmounts) {
+      if (itemAmt > wallet.maxTransactionAmount) {
+        throw new AppError(
+          403,
+          'WALLET_LIMIT_EXCEEDED',
+          `Amount exceeds wallet per-transaction limit of ${wallet.maxTransactionAmount.toString()} minor units`,
+        );
+      }
+    }
+  }
+
+  if (wallet.dailySpendLimit !== null && totalRequestedSpend > 0n) {
+    const now = new Date();
+    const startOfUtcDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+
+    const todaysRows = await tx.transaction.findMany({
+      where: {
+        walletId: wallet.id,
+        status: 'COMPLETED',
+        createdAt: { gte: startOfUtcDay },
+        type: { in: ['DEBIT', 'HOLD', 'TRANSFER_OUT', 'ROLLBACK', 'RELEASE'] },
+      },
+      select: {
+        transactionId: true,
+        originalTransactionId: true,
+        type: true,
+        amount: true,
+      },
+    });
+
+    const todaysSpendIds = new Set<string>();
+    let netDailySpend = 0n;
+
+    for (const row of todaysRows) {
+      if (row.type === 'DEBIT' || row.type === 'HOLD' || row.type === 'TRANSFER_OUT') {
+        todaysSpendIds.add(row.transactionId);
+        netDailySpend += row.amount;
+      }
+    }
+
+    for (const row of todaysRows) {
+      if (
+        (row.type === 'ROLLBACK' || row.type === 'RELEASE') &&
+        row.originalTransactionId !== null &&
+        todaysSpendIds.has(row.originalTransactionId)
+      ) {
+        netDailySpend -= row.amount;
+      }
+    }
+
+    if (netDailySpend < 0n) {
+      netDailySpend = 0n;
+    }
+
+    if (netDailySpend + totalRequestedSpend > wallet.dailySpendLimit) {
+      throw new AppError(
+        403,
+        'WALLET_LIMIT_EXCEEDED',
+        `Transaction exceeds wallet daily spend limit of ${wallet.dailySpendLimit.toString()} minor units`,
+      );
+    }
+  }
 }
 
 async function enforceAppSpendingLimits(
@@ -302,7 +406,7 @@ async function enforceAppSpendingLimits(
         appId,
         status: 'COMPLETED',
         createdAt: { gte: startOfUtcDay },
-        type: { in: ['DEBIT', 'HOLD', 'ROLLBACK', 'RELEASE'] },
+        type: { in: ['DEBIT', 'HOLD', 'TRANSFER_OUT', 'ROLLBACK', 'RELEASE'] },
       },
       select: {
         transactionId: true,
@@ -316,7 +420,7 @@ async function enforceAppSpendingLimits(
     let netDailySpend = 0n;
 
     for (const row of todaysRows) {
-      if (row.type === 'DEBIT' || row.type === 'HOLD') {
+      if (row.type === 'DEBIT' || row.type === 'HOLD' || row.type === 'TRANSFER_OUT') {
         todaysSpendIds.add(row.transactionId);
         netDailySpend += row.amount;
       }
@@ -493,6 +597,31 @@ export async function createSession(userId: string, appId: string, currency: str
   };
 }
 
+export async function revokeSession(sessionId: string, appId: string) {
+  const existing = await prisma.session.findUnique({
+    where: { id: sessionId },
+    select: { id: true, appId: true, revokedAt: true },
+  });
+
+  if (!existing || existing.appId !== appId) {
+    throw new AppError(404, 'SESSION_NOT_FOUND', 'Session not found');
+  }
+
+  const revokedAt = existing.revokedAt ?? new Date();
+  if (!existing.revokedAt) {
+    await prisma.session.update({
+      where: { id: sessionId },
+      data: { revokedAt },
+    });
+  }
+
+  return {
+    session_id: sessionId,
+    revoked: true,
+    revoked_at: revokedAt.toISOString(),
+  };
+}
+
 export async function getBalance(walletId: string, requestedCurrency?: string) {
   const wallet = await prisma.wallet.findUnique({
     where: { id: walletId },
@@ -560,9 +689,11 @@ export async function getWalletBalanceAt(
     switch (bucket.type) {
       case 'CREDIT':
       case 'ROLLBACK':
+      case 'TRANSFER_IN':
         availableBalance += sum;
         break;
       case 'DEBIT':
+      case 'TRANSFER_OUT':
         availableBalance -= sum;
         break;
       case 'HOLD':
@@ -795,6 +926,7 @@ export async function debitWallet(input: DebitOrCreditInput): Promise<Transactio
       }
 
       await enforceAppSpendingLimits(tx, appId, amount);
+      await enforceWalletSpendingLimits(tx, wallet, amount);
 
       if (wallet.balance < amount) {
         throw new AppError(402, 'INSUFFICIENT_FUNDS', 'Insufficient wallet balance');
@@ -1070,7 +1202,7 @@ export async function holdWallet(input: DebitOrCreditInput): Promise<Transaction
   let capturedHash = '';
 
   try {
-    return await prisma.$transaction(async (tx) => {
+    const outcome = await prisma.$transaction(async (tx) => {
       const wallet = await lockWalletForUpdate(tx, walletId, {
         appIsSandbox,
         requestedCurrency: currency,
@@ -1088,7 +1220,7 @@ export async function holdWallet(input: DebitOrCreditInput): Promise<Transaction
 
       const existing = await tx.transaction.findUnique({ where: { transactionId } });
       if (existing) {
-        return assertIdempotentMatch(existing, capturedSpec, capturedHash);
+        return { response: assertIdempotentMatch(existing, capturedSpec, capturedHash), isNew: false };
       }
 
       if (wallet.status === 'FROZEN') {
@@ -1107,6 +1239,7 @@ export async function holdWallet(input: DebitOrCreditInput): Promise<Transaction
       }
 
       await enforceAppSpendingLimits(tx, appId, amount);
+      await enforceWalletSpendingLimits(tx, wallet, amount);
 
       if (wallet.balance < amount) {
         throw new AppError(402, 'INSUFFICIENT_FUNDS', 'Insufficient available wallet balance for hold');
@@ -1152,8 +1285,13 @@ export async function holdWallet(input: DebitOrCreditInput): Promise<Transaction
         },
       });
 
-      return formatTransactionResponse(created);
+      return { response: formatTransactionResponse(created), isNew: true };
     });
+
+    if (outcome.isNew) {
+      dispatchWebhook(appId, 'wallet.held', outcome.response);
+    }
+    return outcome.response;
   } catch (err) {
     if (!capturedHash) throw err;
     return handleUniqueConstraintRace(err, transactionId, capturedSpec, capturedHash);
@@ -1171,6 +1309,7 @@ async function resolveHoldWallet(
     appIsSandbox,
     transactionId,
     holdTransactionId,
+    amount: requestedCaptureAmount,
     currency,
     metadata,
   } = input;
@@ -1178,7 +1317,7 @@ async function resolveHoldWallet(
   let capturedHash = '';
 
   try {
-    return await prisma.$transaction(async (tx) => {
+    const outcome = await prisma.$transaction(async (tx) => {
       const wallet = await lockWalletForUpdate(tx, walletId, {
         appIsSandbox,
         requestedCurrency: currency,
@@ -1188,7 +1327,7 @@ async function resolveHoldWallet(
         walletId,
         appId,
         type: resolutionType,
-        requestAmount: null,
+        requestAmount: resolutionType === 'CAPTURE' ? (requestedCaptureAmount ?? null) : null,
         currency: wallet.currency,
         originalTransactionId: holdTransactionId,
       };
@@ -1196,7 +1335,7 @@ async function resolveHoldWallet(
 
       const existingByTxId = await tx.transaction.findUnique({ where: { transactionId } });
       if (existingByTxId) {
-        return assertIdempotentMatch(existingByTxId, capturedSpec, capturedHash);
+        return { response: assertIdempotentMatch(existingByTxId, capturedSpec, capturedHash), isNew: false };
       }
 
       const existingResolution = await tx.transaction.findUnique({
@@ -1217,7 +1356,7 @@ async function resolveHoldWallet(
             `Hold transaction was already finalized with ${existingResolution.type}`,
           );
         }
-        return formatTransactionResponse(existingResolution);
+        return { response: formatTransactionResponse(existingResolution), isNew: false };
       }
 
       const holdTx = await tx.transaction.findUnique({
@@ -1244,15 +1383,32 @@ async function resolveHoldWallet(
         throw new AppError(409, 'HOLD_EXPIRED', 'Cannot capture an expired HOLD transaction');
       }
 
-      const amount = holdTx.amount;
-      if (wallet.heldBalance < amount) {
+      const holdAmount = holdTx.amount;
+      const effectiveAmount =
+        resolutionType === 'CAPTURE' && requestedCaptureAmount !== undefined
+          ? requestedCaptureAmount
+          : holdAmount;
+
+      if (resolutionType === 'CAPTURE' && effectiveAmount > holdAmount) {
+        throw new AppError(
+          422,
+          'INVALID_CAPTURE_AMOUNT',
+          `Capture amount (${effectiveAmount.toString()}) cannot exceed held amount (${holdAmount.toString()})`,
+        );
+      }
+
+      if (wallet.heldBalance < holdAmount) {
         throw new AppError(409, 'INSUFFICIENT_HELD_BALANCE', 'Held balance is lower than hold amount');
       }
 
+      const partialRemainder = resolutionType === 'CAPTURE' ? holdAmount - effectiveAmount : 0n;
       const balanceBefore = wallet.balance;
-      const balanceAfter = resolutionType === 'RELEASE' ? balanceBefore + amount : balanceBefore;
+      const balanceAfter =
+        resolutionType === 'RELEASE'
+          ? balanceBefore + holdAmount
+          : balanceBefore + partialRemainder;
       const heldBalanceBefore = wallet.heldBalance;
-      const heldBalanceAfter = heldBalanceBefore - amount;
+      const heldBalanceAfter = heldBalanceBefore - holdAmount;
 
       if (balanceAfter > MAX_PG_BIGINT) {
         throw new AppError(422, 'BALANCE_OVERFLOW', 'Resulting wallet balance exceeds maximum limit');
@@ -1266,6 +1422,9 @@ async function resolveHoldWallet(
         },
       });
 
+      const captureHeldAfter =
+        partialRemainder > 0n ? heldBalanceBefore - effectiveAmount : heldBalanceAfter;
+
       const resolved = await tx.transaction.create({
         data: {
           transactionId,
@@ -1276,18 +1435,63 @@ async function resolveHoldWallet(
           sessionId,
           type: resolutionType,
           status: 'COMPLETED',
-          amount,
+          amount: effectiveAmount,
           balanceBefore,
-          balanceAfter,
+          balanceAfter: partialRemainder > 0n ? balanceBefore : balanceAfter,
           heldBalanceBefore,
-          heldBalanceAfter,
+          heldBalanceAfter: captureHeldAfter,
           currency: wallet.currency,
           ...(metadata !== undefined ? { metadata: metadata as Prisma.InputJsonValue } : {}),
         },
       });
 
-      return formatTransactionResponse(resolved);
+      if (partialRemainder > 0n) {
+        const autoReleaseTxId = crypto.randomUUID();
+        const releaseHash = computeCanonicalRequestHash({
+          walletId,
+          appId,
+          type: 'RELEASE',
+          requestAmount: partialRemainder,
+          currency: wallet.currency,
+          originalTransactionId: transactionId,
+        });
+
+        await tx.transaction.create({
+          data: {
+            transactionId: autoReleaseTxId,
+            originalTransactionId: transactionId,
+            requestHash: releaseHash,
+            walletId,
+            appId,
+            sessionId,
+            type: 'RELEASE',
+            status: 'COMPLETED',
+            amount: partialRemainder,
+            balanceBefore,
+            balanceAfter,
+            heldBalanceBefore: captureHeldAfter,
+            heldBalanceAfter,
+            currency: wallet.currency,
+            metadata: {
+              reason: 'partial_capture_remainder',
+              hold_transaction_id: holdTransactionId,
+              capture_transaction_id: transactionId,
+            },
+          },
+        });
+      }
+
+      return { response: formatTransactionResponse(resolved), isNew: true };
     });
+
+    if (outcome.isNew) {
+      dispatchWebhook(
+        appId,
+        resolutionType === 'CAPTURE' ? 'wallet.captured' : 'wallet.released',
+        outcome.response,
+      );
+    }
+    return outcome.response;
   } catch (err) {
     if (!capturedHash) throw err;
     return handleUniqueConstraintRace(err, transactionId, capturedSpec, capturedHash);
@@ -1300,6 +1504,210 @@ export function captureWallet(input: HoldResolutionInput): Promise<TransactionRe
 
 export function releaseWallet(input: HoldResolutionInput): Promise<TransactionResponse> {
   return resolveHoldWallet(input, 'RELEASE');
+}
+
+/**
+ * Atomically transfers funds between two wallets of the same currency.
+ * Locks both wallets in deterministic ascending UUID order to prevent deadlocks.
+ */
+export async function transferWallet(input: TransferInput): Promise<TransferResponse> {
+  const {
+    walletId: sourceWalletId,
+    destinationWalletId,
+    appId,
+    sessionId,
+    appIsSandbox,
+    transactionId,
+    amount,
+    currency,
+    metadata,
+  } = input;
+
+  if (sourceWalletId === destinationWalletId) {
+    throw new AppError(400, 'INVALID_TRANSFER_TARGET', 'Source and destination wallets must differ');
+  }
+
+  const sortedWalletIds = [sourceWalletId, destinationWalletId].sort();
+  let capturedSpec!: CanonicalRequestSpec;
+  let capturedHash = '';
+
+  const outcome = await prisma.$transaction(async (tx) => {
+    const lockedRows = await tx.$queryRaw<LockedWalletRow[]>`
+      SELECT * FROM wallets
+      WHERE id = ANY(${sortedWalletIds}::uuid[])
+      ORDER BY id ASC
+      FOR UPDATE
+    `;
+
+    const rowMap = new Map(lockedRows.map((r) => [r.id, r]));
+    const srcRow = rowMap.get(sourceWalletId);
+    const dstRow = rowMap.get(destinationWalletId);
+
+    if (!srcRow) {
+      throw new AppError(404, 'WALLET_NOT_FOUND', 'Source wallet not found');
+    }
+    if (!dstRow) {
+      throw new AppError(404, 'DESTINATION_WALLET_NOT_FOUND', 'Destination wallet not found');
+    }
+
+    const srcIsSandbox = Boolean(srcRow.is_sandbox);
+    const dstIsSandbox = Boolean(dstRow.is_sandbox);
+    assertEnvironmentMatch(appIsSandbox, srcIsSandbox);
+    assertEnvironmentMatch(appIsSandbox, dstIsSandbox);
+    assertCurrencyMatch(srcRow.currency, currency);
+    if (srcRow.currency !== dstRow.currency) {
+      throw new AppError(
+        400,
+        'CURRENCY_MISMATCH',
+        `Destination wallet currency (${dstRow.currency}) does not match source wallet currency (${srcRow.currency})`,
+      );
+    }
+
+    capturedSpec = {
+      walletId: sourceWalletId,
+      appId,
+      type: 'TRANSFER_OUT',
+      requestAmount: amount,
+      currency: srcRow.currency,
+      originalTransactionId: destinationWalletId,
+    };
+    capturedHash = computeCanonicalRequestHash(capturedSpec);
+
+    const existingOut = await tx.transaction.findUnique({ where: { transactionId } });
+    if (existingOut) {
+      const sourceRes = assertIdempotentMatch(existingOut, capturedSpec, capturedHash);
+      const existingIn = await tx.transaction.findUnique({
+        where: { originalTransactionId: transactionId },
+      });
+      if (!existingIn) {
+        throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Transfer destination ledger record missing');
+      }
+      return {
+        source: sourceRes,
+        destination: formatTransactionResponse(existingIn),
+        isNew: false,
+      };
+    }
+
+    if (srcRow.status === 'FROZEN') {
+      throw new AppError(423, 'WALLET_FROZEN', 'Source wallet is frozen; outgoing transfers are locked');
+    }
+
+    const srcBalance = typeof srcRow.balance === 'bigint' ? srcRow.balance : BigInt(srcRow.balance);
+    const srcHeld =
+      typeof srcRow.held_balance === 'bigint' ? srcRow.held_balance : BigInt(srcRow.held_balance ?? 0);
+    const dstBalance = typeof dstRow.balance === 'bigint' ? dstRow.balance : BigInt(dstRow.balance);
+    const dstHeld =
+      typeof dstRow.held_balance === 'bigint' ? dstRow.held_balance : BigInt(dstRow.held_balance ?? 0);
+
+    const srcMaxTx =
+      srcRow.max_transaction_amount != null
+        ? typeof srcRow.max_transaction_amount === 'bigint'
+          ? srcRow.max_transaction_amount
+          : BigInt(srcRow.max_transaction_amount)
+        : null;
+    const srcDailyLimit =
+      srcRow.daily_spend_limit != null
+        ? typeof srcRow.daily_spend_limit === 'bigint'
+          ? srcRow.daily_spend_limit
+          : BigInt(srcRow.daily_spend_limit)
+        : null;
+
+    await enforceAppSpendingLimits(tx, appId, amount);
+    await enforceWalletSpendingLimits(
+      tx,
+      { id: sourceWalletId, maxTransactionAmount: srcMaxTx, dailySpendLimit: srcDailyLimit },
+      amount,
+    );
+
+    if (srcBalance < amount) {
+      throw new AppError(402, 'INSUFFICIENT_FUNDS', 'Insufficient source wallet balance for transfer');
+    }
+
+    const srcBalanceAfter = srcBalance - amount;
+    const dstBalanceAfter = dstBalance + amount;
+
+    if (dstBalanceAfter > MAX_PG_BIGINT) {
+      throw new AppError(422, 'BALANCE_OVERFLOW', 'Destination wallet balance exceeds maximum limit');
+    }
+
+    await tx.wallet.update({
+      where: { id: sourceWalletId },
+      data: { balance: srcBalanceAfter },
+    });
+    await tx.wallet.update({
+      where: { id: destinationWalletId },
+      data: { balance: dstBalanceAfter },
+    });
+
+    const outMeta = { ...(metadata ?? {}), destination_wallet_id: destinationWalletId };
+    const inMeta = { ...(metadata ?? {}), source_wallet_id: sourceWalletId };
+
+    const outTx = await tx.transaction.create({
+      data: {
+        transactionId,
+        requestHash: capturedHash,
+        walletId: sourceWalletId,
+        appId,
+        sessionId,
+        type: 'TRANSFER_OUT',
+        status: 'COMPLETED',
+        amount,
+        balanceBefore: srcBalance,
+        balanceAfter: srcBalanceAfter,
+        heldBalanceBefore: srcHeld,
+        heldBalanceAfter: srcHeld,
+        currency: srcRow.currency,
+        metadata: outMeta as Prisma.InputJsonValue,
+      },
+    });
+
+    const inTxId = crypto.randomUUID();
+    const inHash = computeCanonicalRequestHash({
+      walletId: destinationWalletId,
+      appId,
+      type: 'TRANSFER_IN',
+      requestAmount: amount,
+      currency: dstRow.currency,
+      originalTransactionId: transactionId,
+    });
+
+    const inTx = await tx.transaction.create({
+      data: {
+        transactionId: inTxId,
+        originalTransactionId: transactionId,
+        requestHash: inHash,
+        walletId: destinationWalletId,
+        appId,
+        sessionId,
+        type: 'TRANSFER_IN',
+        status: 'COMPLETED',
+        amount,
+        balanceBefore: dstBalance,
+        balanceAfter: dstBalanceAfter,
+        heldBalanceBefore: dstHeld,
+        heldBalanceAfter: dstHeld,
+        currency: dstRow.currency,
+        metadata: inMeta as Prisma.InputJsonValue,
+      },
+    });
+
+    return {
+      source: formatTransactionResponse(outTx),
+      destination: formatTransactionResponse(inTx),
+      isNew: true,
+    };
+  });
+
+  if (outcome.isNew) {
+    dispatchWebhook(appId, 'wallet.transferred', outcome.source);
+  }
+
+  return {
+    transaction_id: transactionId,
+    source: outcome.source,
+    destination: outcome.destination,
+  };
 }
 
 /**

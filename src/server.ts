@@ -1,4 +1,4 @@
-import { app } from './app';
+import { app, setShuttingDown } from './app';
 import { config } from './config/env';
 import { prisma } from './db';
 import { logger } from './logger';
@@ -54,6 +54,7 @@ async function shutdown(signal: string): Promise<void> {
     return;
   }
   isShuttingDown = true;
+  setShuttingDown(true);
   logger.info({ signal }, 'graceful_shutdown_initiated');
 
   if (holdCleanupInterval) {

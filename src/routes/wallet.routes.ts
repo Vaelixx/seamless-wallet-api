@@ -18,12 +18,15 @@ import {
   listWalletWebhooks,
   releaseWallet,
   rollbackWallet,
+  transferWallet,
 } from '../services/wallet.service';
+import { retryWebhookDelivery } from '../services/webhook';
 import type { AuthenticatedApp, SessionAuthContext } from '../types/express';
 import {
   balanceAtQuerySchema,
   balanceQuerySchema,
   batchSchema,
+  captureSchema,
   creditSchema,
   cursorPaginationSchema,
   debitSchema,
@@ -32,6 +35,8 @@ import {
   holdSchema,
   listTransactionsQuerySchema,
   rollbackSchema,
+  transferSchema,
+  uuidSchema,
 } from '../validation';
 
 export const walletRouter = Router();
@@ -151,6 +156,40 @@ walletRouter.get(
 );
 
 walletRouter.post(
+  '/webhooks/:id/retry',
+  verifySession,
+  requireScope('wallet:read'),
+  asyncHandler(async (req, res) => {
+    const session = requireSession(req);
+    const deliveryId = uuidSchema.parse(req.params.id);
+    const result = await retryWebhookDelivery(deliveryId, session.walletId, session.appId);
+    sendSuccess(res, result);
+  }),
+);
+
+walletRouter.post(
+  '/transfer',
+  verifySession,
+  requireScope('wallet:transfer'),
+  asyncHandler(async (req, res) => {
+    const session = requireSession(req);
+    const body = transferSchema.parse(req.body);
+    const result = await transferWallet({
+      walletId: session.walletId,
+      destinationWalletId: body.destination_wallet_id,
+      appId: session.appId,
+      sessionId: session.sessionId,
+      appIsSandbox: session.isSandbox,
+      transactionId: body.transaction_id,
+      amount: body.amount,
+      currency: body.currency,
+      metadata: body.metadata,
+    });
+    sendSuccess(res, result);
+  }),
+);
+
+walletRouter.post(
   '/debit',
   verifySession,
   requireScope('wallet:debit'),
@@ -241,7 +280,7 @@ walletRouter.post(
   requireScope('wallet:hold'),
   asyncHandler(async (req, res) => {
     const session = requireSession(req);
-    const body = holdResolutionSchema.parse(req.body);
+    const body = captureSchema.parse(req.body);
     const result = await captureWallet({
       walletId: session.walletId,
       appId: session.appId,
@@ -249,6 +288,7 @@ walletRouter.post(
       appIsSandbox: session.isSandbox,
       transactionId: body.transaction_id,
       holdTransactionId: body.hold_transaction_id,
+      amount: body.amount,
       currency: body.currency,
       metadata: body.metadata,
     });

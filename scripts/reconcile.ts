@@ -51,9 +51,11 @@ export function auditWallets(wallets: ReconcilableWallet[]): ReconciliationSumma
 
       switch (tx.type) {
         case 'CREDIT':
+        case 'TRANSFER_IN':
           expectedBalance += tx.amount;
           break;
         case 'DEBIT':
+        case 'TRANSFER_OUT':
           expectedBalance -= tx.amount;
           break;
         case 'ROLLBACK':

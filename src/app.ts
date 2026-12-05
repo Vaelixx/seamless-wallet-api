@@ -7,15 +7,25 @@ import swaggerUi from 'swagger-ui-express';
 import { config } from './config/env';
 import { prisma } from './db';
 import { openApiDocument } from './docs/openapi';
-import { AppError, asyncHandler, errorHandler, sendPaginated, sendSuccess } from './errors';
+import { AppError, asyncHandler, errorHandler, sendSuccess } from './errors';
 import { renderPrometheusMetrics } from './metrics';
+import { createRateLimiter } from './middleware/rateLimit';
 import { attachRequestId } from './middleware/requestId';
 import { requireAdminKey } from './middleware/requireAdminKey';
+import { adminRouter } from './routes/admin.routes';
 import { sessionRouter } from './routes/session.routes';
 import { walletRouter } from './routes/wallet.routes';
-import { listAuditLogs } from './services/audit.service';
 import type {} from './types/express';
-import { cursorPaginationSchema } from './validation';
+
+let shuttingDown = false;
+
+export function setShuttingDown(value: boolean): void {
+  shuttingDown = value;
+}
+
+export function isServerShuttingDown(): boolean {
+  return shuttingDown;
+}
 
 export const app = express();
 
@@ -44,7 +54,15 @@ app.use(
       'X-Request-Id',
       'X-Admin-Key',
     ],
-    exposedHeaders: ['X-Request-Id', 'X-API-Version', 'X-Response-Time'],
+    exposedHeaders: [
+      'X-Request-Id',
+      'X-API-Version',
+      'X-Response-Time',
+      'X-RateLimit-Limit',
+      'X-RateLimit-Remaining',
+      'X-RateLimit-Reset',
+      'Retry-After',
+    ],
     maxAge: 600,
   }),
 );
@@ -58,24 +76,56 @@ app.use(
   }),
 );
 
+app.get('/livez', (_req, res) => {
+  sendSuccess(res, {
+    status: 'ok',
+    version: '1.1',
+    uptimeSeconds: Math.floor(process.uptime()),
+  });
+});
+
+async function checkReadiness(): Promise<{ ready: boolean; dbHealthy: boolean }> {
+  if (shuttingDown) {
+    return { ready: false, dbHealthy: true };
+  }
+  let dbHealthy = true;
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+  } catch {
+    dbHealthy = false;
+  }
+  return { ready: dbHealthy, dbHealthy };
+}
+
+app.get(
+  '/readyz',
+  asyncHandler(async (_req, res) => {
+    const { ready, dbHealthy } = await checkReadiness();
+    sendSuccess(
+      res,
+      {
+        status: ready ? 'ready' : shuttingDown ? 'shutting_down' : 'degraded',
+        db: dbHealthy ? 'ok' : 'error',
+        version: '1.1',
+      },
+      ready ? 200 : 503,
+    );
+  }),
+);
+
 app.get(
   '/health',
   asyncHandler(async (_req, res) => {
-    let dbHealthy = true;
-    try {
-      await prisma.$queryRaw`SELECT 1`;
-    } catch {
-      dbHealthy = false;
-    }
+    const { ready } = await checkReadiness();
 
     sendSuccess(
       res,
       {
-        status: dbHealthy ? 'ok' : 'degraded',
-        version: '1.0',
+        status: ready ? 'ok' : shuttingDown ? 'shutting_down' : 'degraded',
+        version: '1.1',
         uptimeSeconds: Math.floor(process.uptime()),
       },
-      dbHealthy ? 200 : 503,
+      ready ? 200 : 503,
     );
   }),
 );
@@ -90,23 +140,16 @@ app.get(
   }),
 );
 
-app.get(
-  '/api/v1/admin/audit-logs',
-  requireAdminKey,
-  asyncHandler(async (req, res) => {
-    const query = cursorPaginationSchema.parse(req.query);
-    const page = await listAuditLogs(query);
-    sendPaginated(res, page);
-  }),
-);
-
 app.get('/docs.json', (_req, res) => {
   res.status(200).json(openApiDocument);
 });
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiDocument));
 
-app.use('/api/v1/sessions', sessionRouter);
-app.use('/api/v1/wallet', walletRouter);
+const apiRateLimiter = createRateLimiter();
+
+app.use('/api/v1/admin', adminRouter);
+app.use('/api/v1/sessions', apiRateLimiter, sessionRouter);
+app.use('/api/v1/wallet', apiRateLimiter, walletRouter);
 
 app.use((_req, _res, next) => {
   next(new AppError(404, 'NOT_FOUND', 'Route not found'));

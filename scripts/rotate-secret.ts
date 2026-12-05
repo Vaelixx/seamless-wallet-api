@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { stdin as input, stdout as output } from 'node:process';
 import readline from 'node:readline/promises';
+import { config } from '../src/config/env';
 import { prisma } from '../src/db';
 import { recordAuditLog } from '../src/services/audit.service';
 import { encrypt } from '../src/utils/crypto';
@@ -35,7 +36,7 @@ async function main(): Promise<void> {
   const appId = await resolveAppId();
   const existing = await prisma.app.findUnique({
     where: { id: appId },
-    select: { id: true, name: true },
+    select: { id: true, name: true, secretKey: true },
   });
 
   if (!existing) {
@@ -45,11 +46,18 @@ async function main(): Promise<void> {
 
   const newPlainSecret = crypto.randomBytes(32).toString('hex');
   const encryptedSecret = encrypt(newPlainSecret);
+  const graceHours = config.SECRET_ROTATION_GRACE_HOURS;
+  const previousSecretExpiresAt =
+    graceHours > 0 ? new Date(Date.now() + graceHours * 3_600_000) : null;
 
   await prisma.$transaction(async (tx) => {
     await tx.app.update({
       where: { id: appId },
-      data: { secretKey: encryptedSecret },
+      data: {
+        secretKey: encryptedSecret,
+        previousSecretKey: graceHours > 0 ? existing.secretKey : null,
+        previousSecretExpiresAt,
+      },
     });
 
     await recordAuditLog(
@@ -57,7 +65,7 @@ async function main(): Promise<void> {
         action: 'SECRET_ROTATED',
         targetType: 'App',
         targetId: existing.id,
-        details: { appName: existing.name },
+        details: { appName: existing.name, graceHours },
       },
       tx,
     );

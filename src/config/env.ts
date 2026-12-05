@@ -69,6 +69,17 @@ const envSchema = z.object({
     .default('false')
     .transform((v) => v.trim().toLowerCase() === 'true' || v.trim() === '1'),
   HOLD_CLEANUP_INTERVAL_MS: z.coerce.number().int().min(1000).default(60_000),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),
+  RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().min(0).default(300),
+  REQUIRE_HMAC_TIMESTAMP: z
+    .string()
+    .default('true')
+    .transform((v) => v.trim().toLowerCase() !== 'false' && v.trim() !== '0'),
+  ALLOW_PRIVATE_WEBHOOKS: z
+    .string()
+    .default('false')
+    .transform((v) => v.trim().toLowerCase() === 'true' || v.trim() === '1'),
+  SECRET_ROTATION_GRACE_HOURS: z.coerce.number().int().min(0).max(720).default(24),
   LOG_LEVEL: z
     .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
     .optional(),

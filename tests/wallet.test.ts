@@ -27,6 +27,7 @@ process.env.ENCRYPTION_KEY ??= '0123456789abcdef0123456789abcdef0123456789abcdef
 process.env.ADMIN_API_KEY ??= 'test-admin-api-key-with-high-entropy-12345';
 process.env.SESSION_TTL_SECONDS ??= '900';
 process.env.ALLOWED_ORIGINS ??= 'https://partner.example.com';
+process.env.RATE_LIMIT_MAX_REQUESTS ??= '10000';
 
 const ADMIN_KEY = process.env.ADMIN_API_KEY;
 const USER_ID = '11111111-1111-4111-8111-111111111111';
@@ -50,6 +51,7 @@ const ALL_SCOPES = [
   'wallet:rollback',
   'wallet:hold',
   'wallet:batch',
+  'wallet:transfer',
 ];
 
 interface WalletRecord {
@@ -60,6 +62,8 @@ interface WalletRecord {
   currency: string;
   status: WalletStatus;
   isSandbox: boolean;
+  maxTransactionAmount: bigint | null;
+  dailySpendLimit: bigint | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -68,6 +72,8 @@ interface AppRecord {
   id: string;
   name: string;
   secretKey: string;
+  previousSecretKey: string | null;
+  previousSecretExpiresAt: Date | null;
   isActive: boolean;
   isSandbox: boolean;
   scopes: string[];
@@ -140,6 +146,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
       currency: 'EUR',
       status: 'ACTIVE',
       isSandbox: false,
+      maxTransactionAmount: null,
+      dailySpendLimit: null,
       createdAt: genesisTimestamp,
       updatedAt: genesisTimestamp,
     });
@@ -152,6 +160,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
       currency: 'USD',
       status: 'ACTIVE',
       isSandbox: false,
+      maxTransactionAmount: null,
+      dailySpendLimit: null,
       createdAt: genesisTimestamp,
       updatedAt: genesisTimestamp,
     });
@@ -164,6 +174,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
       currency: 'CREDITS',
       status: 'ACTIVE',
       isSandbox: true,
+      maxTransactionAmount: null,
+      dailySpendLimit: null,
       createdAt: genesisTimestamp,
       updatedAt: genesisTimestamp,
     });
@@ -172,6 +184,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
       id: APP_A_ID,
       name: 'Production Partner App A',
       secretKey: encryptFn(APP_A_SECRET),
+      previousSecretKey: null,
+      previousSecretExpiresAt: null,
       isActive: true,
       isSandbox: false,
       scopes: [...ALL_SCOPES],
@@ -187,6 +201,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
       id: APP_READONLY_ID,
       name: 'Analytics Read-Only Key',
       secretKey: encryptFn(APP_READONLY_SECRET),
+      previousSecretKey: null,
+      previousSecretExpiresAt: null,
       isActive: true,
       isSandbox: false,
       scopes: ['wallet:read'],
@@ -202,6 +218,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
       id: APP_SANDBOX_ID,
       name: 'Sandbox Partner App',
       secretKey: encryptFn(APP_SANDBOX_SECRET),
+      previousSecretKey: null,
+      previousSecretExpiresAt: null,
       isActive: true,
       isSandbox: true,
       scopes: [...ALL_SCOPES],
@@ -335,10 +353,25 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
         const entry: WebhookDelivery = {
           id: crypto.randomUUID(),
           ...data,
+          payload: data.payload ?? null,
+          nextRetryAt: data.nextRetryAt ?? null,
           createdAt: new Date(),
         };
         webhookDeliveries.push(entry);
         return entry;
+      },
+      findUnique: async ({ where }: { where: { id: string } }) =>
+        webhookDeliveries.find((w) => w.id === where.id) ?? null,
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { id: string };
+        data: Partial<WebhookDelivery>;
+      }) => {
+        const found = webhookDeliveries.find((w) => w.id === where.id)!;
+        Object.assign(found, data);
+        return { ...found };
       },
       findMany: async ({
         where,
@@ -389,6 +422,39 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
         }
         return null;
       },
+      findMany: async () => {
+        const allTxs = Array.from(ledgerByTxId.values()).sort(
+          (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
+        );
+        return Array.from(wallets.values()).map((w) => ({
+          ...w,
+          transactions: allTxs.filter((t) => t.walletId === w.id),
+        }));
+      },
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { id: string };
+        data: {
+          balance?: bigint;
+          heldBalance?: bigint;
+          status?: WalletStatus;
+          maxTransactionAmount?: bigint | null;
+          dailySpendLimit?: bigint | null;
+        };
+      }) => {
+        const target = wallets.get(where.id)!;
+        if (data.balance !== undefined) target.balance = data.balance;
+        if (data.heldBalance !== undefined) target.heldBalance = data.heldBalance;
+        if (data.status !== undefined) target.status = data.status;
+        if (data.maxTransactionAmount !== undefined) {
+          target.maxTransactionAmount = data.maxTransactionAmount;
+        }
+        if (data.dailySpendLimit !== undefined) target.dailySpendLimit = data.dailySpendLimit;
+        target.updatedAt = new Date();
+        return { ...target };
+      },
     });
 
     Object.assign(prisma.session, {
@@ -432,6 +498,17 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
             isSandbox: w.isSandbox,
           },
         };
+      },
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { id: string };
+        data: { revokedAt?: Date | null };
+      }) => {
+        const record = sessions.get(where.id)!;
+        if (data.revokedAt !== undefined) record.revokedAt = data.revokedAt;
+        return { ...record };
       },
     });
 
@@ -568,6 +645,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
                   currency: w.currency,
                   status: w.status,
                   is_sandbox: w.isSandbox,
+                  max_transaction_amount: w.maxTransactionAmount,
+                  daily_spend_limit: w.dailySpendLimit,
                   created_at: w.createdAt,
                   updated_at: w.updatedAt,
                 }));
@@ -583,6 +662,8 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
                 currency: w.currency,
                 status: w.status,
                 is_sandbox: w.isSandbox,
+                max_transaction_amount: w.maxTransactionAmount,
+                daily_spend_limit: w.dailySpendLimit,
                 created_at: w.createdAt,
                 updated_at: w.updatedAt,
               },
@@ -590,6 +671,56 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
           },
           app: {
             findUnique: async ({ where }: { where: { id: string } }) => apps.get(where.id) ?? null,
+            create: async ({ data }: { data: Partial<AppRecord> & { name: string; secretKey: string } }) => {
+              const created: AppRecord = {
+                id: crypto.randomUUID(),
+                name: data.name,
+                secretKey: data.secretKey,
+                previousSecretKey: null,
+                previousSecretExpiresAt: null,
+                isActive: true,
+                isSandbox: Boolean(data.isSandbox),
+                scopes: data.scopes ?? [...ALL_SCOPES],
+                allowedIps: data.allowedIps ?? [],
+                maxTransactionAmount: data.maxTransactionAmount ?? null,
+                dailySpendLimit: data.dailySpendLimit ?? null,
+                webhookUrl: data.webhookUrl ?? null,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+              };
+              apps.set(created.id, created);
+              return { ...created };
+            },
+            update: async ({ where, data }: { where: { id: string }; data: Partial<AppRecord> }) => {
+              const target = apps.get(where.id)!;
+              Object.assign(target, data, { updatedAt: new Date() });
+              return { ...target };
+            },
+          },
+          auditLog: {
+            create: async ({
+              data,
+            }: {
+              data: {
+                action: AuditAction;
+                actor: string;
+                targetType: string;
+                targetId: string;
+                details: AuditLog['details'];
+              };
+            }) => {
+              const entry: AuditLog = {
+                id: crypto.randomUUID(),
+                action: data.action,
+                actor: data.actor,
+                targetType: data.targetType,
+                targetId: data.targetId,
+                details: data.details,
+                createdAt: new Date(),
+              };
+              auditLogs.push(entry);
+              return entry;
+            },
           },
           wallet: {
             update: async ({
@@ -597,11 +728,12 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
               data,
             }: {
               where: { id: string };
-              data: { balance?: bigint; heldBalance?: bigint };
+              data: { balance?: bigint; heldBalance?: bigint; status?: WalletStatus };
             }) => {
               const target = wallets.get(where.id)!;
               if (data.balance !== undefined) target.balance = data.balance;
               if (data.heldBalance !== undefined) target.heldBalance = data.heldBalance;
+              if (data.status !== undefined) target.status = data.status;
               target.updatedAt = new Date();
               return { ...target };
             },
@@ -624,6 +756,7 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
               where: {
                 transactionId?: { in: string[] };
                 appId?: string;
+                walletId?: string;
                 status?: TransactionStatus;
                 createdAt?: { gte: Date };
                 type?: { in: TransactionType[] };
@@ -634,6 +767,7 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
                   return false;
                 }
                 if (where.appId && row.appId !== where.appId) return false;
+                if (where.walletId && row.walletId !== where.walletId) return false;
                 if (where.status && row.status !== where.status) return false;
                 if (where.createdAt && row.createdAt < where.createdAt.gte) return false;
                 if (where.type && !where.type.in.includes(row.type)) return false;
@@ -965,5 +1099,111 @@ describe('Seamless Wallet API - Enterprise+ Full Production Suite', () => {
     );
     assert.equal(cleanAudit.totalWalletsChecked, 3);
     assert.equal(cleanAudit.discrepancies.length, 0);
+  });
+
+  it('supports v1.1 features: /livez & /readyz, session HMAC + revoke, partial capture, atomic transfer, wallet limits, secret rotation grace window, and admin API', async () => {
+    // 1. /livez & /readyz
+    const liveRes = await fetch(`${baseUrl}/livez`);
+    assert.equal(liveRes.status, 200);
+    const readyRes = await fetch(`${baseUrl}/readyz`);
+    assert.equal(readyRes.status, 200);
+
+    // 2. Unauthenticated POST /api/v1/sessions must be rejected (401)
+    const unauthSession = await fetch(`${baseUrl}/api/v1/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ user_id: USER_ID, app_id: APP_A_ID, currency: 'EUR' }),
+    });
+    assert.equal(unauthSession.status, 401);
+
+    // 3. Session revocation
+    const client = new WalletClient({ baseUrl, appId: APP_A_ID, secretKey: APP_A_SECRET });
+    const tempSession = await client.createSession(USER_ID, 'EUR');
+    const revoked = await client.revokeSession(tempSession.token);
+    assert.equal(revoked.revoked, true);
+    await assert.rejects(
+      () => client.getBalance(tempSession.token),
+      (err: unknown) => err instanceof WalletApiError && err.statusCode === 401,
+    );
+
+    // 4. Partial capture on HOLD (hold 1000, capture 600 -> 400 auto-released)
+    const beforeBal = wallets.get(EUR_WALLET_ID)!.balance;
+    const holdTx = await client.hold(sessionToken, { amount: 1000n, currency: 'EUR' });
+    const capTx = await client.capture(sessionToken, {
+      holdTransactionId: holdTx.transaction_id,
+      amount: 600n,
+      currency: 'EUR',
+    });
+    assert.equal(capTx.amount, '600');
+    assert.equal(wallets.get(EUR_WALLET_ID)!.balance, beforeBal - 600n);
+    assert.equal(wallets.get(EUR_WALLET_ID)!.heldBalance, 0n);
+
+    // 5. Atomic wallet-to-wallet transfer (EUR -> EUR_WALLET_2)
+    const EUR_WALLET_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    wallets.set(EUR_WALLET_2, {
+      id: EUR_WALLET_2,
+      userId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      balance: 0n,
+      heldBalance: 0n,
+      currency: 'EUR',
+      status: 'ACTIVE',
+      isSandbox: false,
+      maxTransactionAmount: null,
+      dailySpendLimit: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const transferRes = await client.transfer(sessionToken, {
+      destinationWalletId: EUR_WALLET_2,
+      amount: 500n,
+      currency: 'EUR',
+    });
+    assert.equal(transferRes.source.type, 'TRANSFER_OUT');
+    assert.equal(transferRes.destination.type, 'TRANSFER_IN');
+    assert.equal(wallets.get(EUR_WALLET_2)!.balance, 500n);
+
+    // 6. Per-wallet spending limit via Admin API
+    const limitRes = await fetch(`${baseUrl}/api/v1/admin/wallets/${EUR_WALLET_ID}/limits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-admin-key': ADMIN_KEY },
+      body: JSON.stringify({ max_transaction_amount: 100 }),
+    });
+    assert.equal(limitRes.status, 200);
+    await assert.rejects(
+      () => client.debit(sessionToken, { amount: 200n, currency: 'EUR' }),
+      (err: unknown) => err instanceof WalletApiError && err.statusCode === 403 && err.code === 'WALLET_LIMIT_EXCEEDED',
+    );
+    await fetch(`${baseUrl}/api/v1/admin/wallets/${EUR_WALLET_ID}/limits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-admin-key': ADMIN_KEY },
+      body: JSON.stringify({ max_transaction_amount: null }),
+    });
+
+    // 7. Zero-downtime secret rotation via Admin API (both old and new secret work during grace window)
+    const rotRes = await fetch(`${baseUrl}/api/v1/admin/apps/${APP_A_ID}/rotate-secret`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-admin-key': ADMIN_KEY },
+      body: JSON.stringify({ grace_hours: 24 }),
+    });
+    assert.equal(rotRes.status, 200);
+    const rotBody = (await rotRes.json()) as { data: { secret_key: string } };
+    const rotatedClient = new WalletClient({
+      baseUrl,
+      appId: APP_A_ID,
+      secretKey: rotBody.data.secret_key,
+    });
+    const balWithOld = await client.getBalance(sessionToken);
+    const balWithNew = await rotatedClient.getBalance(sessionToken);
+    assert.equal(balWithOld.balance, balWithNew.balance);
+
+    // 8. Admin reconcile endpoint confirms 0 discrepancies after partial capture + transfer
+    const recRes = await fetch(`${baseUrl}/api/v1/admin/reconcile`, {
+      method: 'POST',
+      headers: { 'x-admin-key': ADMIN_KEY },
+    });
+    assert.equal(recRes.status, 200);
+    const recBody = (await recRes.json()) as { data: { ok: boolean; discrepancies: unknown[] } };
+    assert.equal(recBody.data.ok, true);
+    assert.equal(recBody.data.discrepancies.length, 0);
   });
 });

@@ -21,6 +21,8 @@ enum TransactionType {
   HOLD
   CAPTURE
   RELEASE
+  TRANSFER_OUT
+  TRANSFER_IN
 
   @@map("transaction_type")
 }
@@ -59,11 +61,13 @@ model Wallet {
   userId            String            @map("user_id") @db.Uuid
   balance           BigInt            @default(0)
   heldBalance       BigInt            @default(0) @map("held_balance")
-  currency          String            @db.VarChar(16)
-  status            WalletStatus      @default(ACTIVE)
-  isSandbox         Boolean           @default(false) @map("is_sandbox")
-  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt         DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+  currency             String            @db.VarChar(16)
+  status               WalletStatus      @default(ACTIVE)
+  isSandbox            Boolean           @default(false) @map("is_sandbox")
+  maxTransactionAmount BigInt?           @map("max_transaction_amount")
+  dailySpendLimit      BigInt?           @map("daily_spend_limit")
+  createdAt            DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user              User              @relation(fields: [userId], references: [id], onDelete: Restrict)
   sessions          Session[]
@@ -78,10 +82,12 @@ model Wallet {
 model App {
   id                   String            @id @default(uuid()) @db.Uuid
   name                 String
-  secretKey            String            @map("secret_key")
-  isActive             Boolean           @default(true) @map("is_active")
-  isSandbox            Boolean           @default(false) @map("is_sandbox")
-  scopes               String[]          @default(["wallet:read", "wallet:debit", "wallet:credit", "wallet:rollback", "wallet:hold", "wallet:batch"])
+  secretKey               String            @map("secret_key")
+  previousSecretKey       String?           @map("previous_secret_key")
+  previousSecretExpiresAt DateTime?         @map("previous_secret_expires_at") @db.Timestamptz(6)
+  isActive                Boolean           @default(true) @map("is_active")
+  isSandbox               Boolean           @default(false) @map("is_sandbox")
+  scopes                  String[]          @default(["wallet:read", "wallet:debit", "wallet:credit", "wallet:rollback", "wallet:hold", "wallet:batch", "wallet:transfer"])
   allowedIps           String[]          @default([]) @map("allowed_ips")
   maxTransactionAmount BigInt?           @map("max_transaction_amount")
   dailySpendLimit      BigInt?           @map("daily_spend_limit")
@@ -154,16 +160,19 @@ model WebhookDelivery {
   transactionId String   @map("transaction_id") @db.Uuid
   event         String   @db.VarChar(64)
   targetUrl     String   @map("target_url")
-  statusCode    Int?     @map("status_code")
+  statusCode    Int?      @map("status_code")
   delivered     Boolean
   attempts      Int
-  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  payload       Json?
+  nextRetryAt   DateTime? @map("next_retry_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  app           App      @relation(fields: [appId], references: [id], onDelete: Restrict)
-  wallet        Wallet   @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  app           App       @relation(fields: [appId], references: [id], onDelete: Restrict)
+  wallet        Wallet    @relation(fields: [walletId], references: [id], onDelete: Restrict)
 
   @@index([walletId, createdAt(sort: Desc)])
   @@index([appId, createdAt(sort: Desc)])
+  @@index([delivered, nextRetryAt])
   @@map("webhook_deliveries")
 }
 

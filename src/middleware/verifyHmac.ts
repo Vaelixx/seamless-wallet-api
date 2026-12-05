@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { config } from '../config/env';
 import { prisma } from '../db';
 import { AppError, asyncHandler } from '../errors';
 import { decrypt } from '../utils/crypto';
@@ -37,6 +38,9 @@ function resolveRawBody(req: Request): Buffer {
 
 function buildSigningPayload(rawBody: Buffer, timestampHeader: string | undefined): Buffer {
   if (timestampHeader === undefined) {
+    if (config.REQUIRE_HMAC_TIMESTAMP) {
+      throw new AppError(401, 'MISSING_TIMESTAMP', 'X-Timestamp header is required');
+    }
     return rawBody;
   }
 
@@ -89,9 +93,32 @@ export const verifyHmac = asyncHandler(async (req: Request, _res: Response, next
   const expectedDigest = computeHmacSignature(secretKey, signingPayload);
   const providedDigest = Buffer.from(signatureHeader, 'hex');
 
-  const isValidSignature =
+  let isValidSignature =
     providedDigest.length === expectedDigest.length &&
     crypto.timingSafeEqual(providedDigest, expectedDigest);
+
+  // Zero-downtime secret rotation grace window
+  if (
+    !isValidSignature &&
+    app &&
+    app.isActive &&
+    app.previousSecretKey &&
+    app.previousSecretExpiresAt &&
+    app.previousSecretExpiresAt.getTime() > Date.now()
+  ) {
+    try {
+      const prevSecret = decrypt(app.previousSecretKey);
+      const prevExpected = computeHmacSignature(prevSecret, signingPayload);
+      isValidSignature =
+        providedDigest.length === prevExpected.length &&
+        crypto.timingSafeEqual(providedDigest, prevExpected);
+      if (isValidSignature) {
+        decryptedOk = true;
+      }
+    } catch {
+      isValidSignature = false;
+    }
+  }
 
   if (!app || !app.isActive || !decryptedOk || !isValidSignature) {
     throw new AppError(401, 'INVALID_SIGNATURE', 'Invalid X-App-Id or X-Signature');

@@ -23,6 +23,8 @@ export const transactionTypeSchema = z.enum([
   'HOLD',
   'CAPTURE',
   'RELEASE',
+  'TRANSFER_OUT',
+  'TRANSFER_IN',
 ]);
 
 const jsonValueSchema: z.ZodType<unknown> = z.lazy(() =>
@@ -161,6 +163,30 @@ export const holdResolutionSchema = z
     path: ['hold_transaction_id'],
   });
 
+export const captureSchema = z
+  .object({
+    transaction_id: uuidSchema,
+    hold_transaction_id: uuidSchema,
+    amount: minorUnitAmountSchema.optional(),
+    currency: currencySchema.optional(),
+    metadata: metadataSchema,
+  })
+  .strict()
+  .refine((data) => data.transaction_id !== data.hold_transaction_id, {
+    message: 'transaction_id must differ from hold_transaction_id',
+    path: ['hold_transaction_id'],
+  });
+
+export const transferSchema = z
+  .object({
+    transaction_id: uuidSchema,
+    destination_wallet_id: uuidSchema,
+    amount: minorUnitAmountSchema,
+    currency: currencySchema.optional(),
+    metadata: metadataSchema,
+  })
+  .strict();
+
 export const rollbackSchema = z
   .object({
     transaction_id: uuidSchema,
@@ -198,3 +224,35 @@ export const batchSchema = z
       path: ['items'],
     },
   );
+
+export const adminCreateAppSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    is_sandbox: z.boolean().default(false),
+    scopes: z.array(z.string().min(1)).min(1).optional(),
+    allowed_ips: z.array(z.string().min(1)).optional(),
+    max_transaction_amount: minorUnitAmountSchema.nullable().optional(),
+    daily_spend_limit: minorUnitAmountSchema.nullable().optional(),
+    webhook_url: z.string().url().nullable().optional(),
+  })
+  .strict();
+
+export const adminRotateSecretSchema = z
+  .object({
+    grace_hours: z.number().int().min(0).max(720).optional(),
+  })
+  .strict();
+
+export const adminWalletStatusSchema = z
+  .object({
+    status: z.enum(['ACTIVE', 'FROZEN']),
+    reason: z.string().trim().max(256).optional(),
+  })
+  .strict();
+
+export const adminWalletLimitsSchema = z
+  .object({
+    max_transaction_amount: minorUnitAmountSchema.nullable().optional(),
+    daily_spend_limit: minorUnitAmountSchema.nullable().optional(),
+  })
+  .strict();

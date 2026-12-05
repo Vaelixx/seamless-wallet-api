@@ -6,6 +6,7 @@ import { auditWallets } from './reconcile';
 
 process.env.NODE_ENV = 'test';
 process.env.LOG_LEVEL = 'silent';
+process.env.RATE_LIMIT_MAX_REQUESTS ??= '10000';
 process.env.DATABASE_URL ??= 'postgresql://postgres:postgres@localhost:5432/seamless_wallet_sim';
 process.env.JWT_SECRET ??= 'sim-jwt-secret-with-at-least-32-characters-entropy';
 process.env.ENCRYPTION_KEY ??= '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -29,6 +30,8 @@ async function runSimulation(): Promise<void> {
     currency: 'EUR',
     status: 'ACTIVE' as WalletStatus,
     isSandbox: false,
+    maxTransactionAmount: null as bigint | null,
+    dailySpendLimit: null as bigint | null,
     createdAt: new Date(),
     updatedAt: new Date(),
   };
@@ -37,6 +40,8 @@ async function runSimulation(): Promise<void> {
     id: APP_ID,
     name: 'Chaos Simulator App',
     secretKey: encrypt(APP_SECRET),
+    previousSecretKey: null as string | null,
+    previousSecretExpiresAt: null as Date | null,
     isActive: true,
     isSandbox: false,
     scopes: [
@@ -46,6 +51,7 @@ async function runSimulation(): Promise<void> {
       'wallet:rollback',
       'wallet:hold',
       'wallet:batch',
+      'wallet:transfer',
     ],
     allowedIps: [] as string[],
     maxTransactionAmount: null,

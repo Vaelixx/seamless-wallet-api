@@ -55,7 +55,9 @@ export type WalletTransactionType =
   | 'ROLLBACK'
   | 'HOLD'
   | 'CAPTURE'
-  | 'RELEASE';
+  | 'RELEASE'
+  | 'TRANSFER_OUT'
+  | 'TRANSFER_IN';
 
 export interface WalletTransactionResponse {
   id: string;
@@ -121,9 +123,30 @@ export interface AmountMutationParams {
 
 export interface HoldResolutionParams {
   holdTransactionId: string;
+  amount?: bigint | number | string;
   currency?: string;
   transactionId?: string;
   metadata?: Record<string, unknown>;
+}
+
+export interface TransferParams {
+  destinationWalletId: string;
+  amount: bigint | number | string;
+  currency?: string;
+  transactionId?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface TransferResponse {
+  transaction_id: string;
+  source: WalletTransactionResponse;
+  destination: WalletTransactionResponse;
+}
+
+export interface RevokeSessionResponse {
+  session_id: string;
+  revoked: boolean;
+  revoked_at: string;
 }
 
 export interface RollbackParams {
@@ -201,11 +224,18 @@ export class WalletClient {
     rawBody: string | Buffer,
     signatureHeader: string,
     secretKey: string,
+    timestampHeader?: string,
   ): boolean {
     if (!HEX_SHA256_REGEX.test(signatureHeader)) {
       return false;
     }
-    const expected = crypto.createHmac('sha256', secretKey).update(rawBody).digest();
+    const payload = timestampHeader
+      ? Buffer.concat([
+          Buffer.from(`${timestampHeader}.`, 'utf8'),
+          typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : rawBody,
+        ])
+      : rawBody;
+    const expected = crypto.createHmac('sha256', secretKey).update(payload).digest();
     const provided = Buffer.from(signatureHeader, 'hex');
     return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
   }
@@ -214,7 +244,16 @@ export class WalletClient {
     return this.request<SessionResponse>('/api/v1/sessions', {
       method: 'POST',
       body: JSON.stringify({ user_id: userId, app_id: this.appId, currency }),
-      signed: false,
+      signed: true,
+    });
+  }
+
+  async revokeSession(sessionToken: string): Promise<RevokeSessionResponse> {
+    return this.request<RevokeSessionResponse>('/api/v1/sessions/revoke', {
+      method: 'POST',
+      sessionToken,
+      body: JSON.stringify({}),
+      signed: true,
     });
   }
 
@@ -369,6 +408,9 @@ export class WalletClient {
     const payload = {
       transaction_id: params.transactionId ?? crypto.randomUUID(),
       hold_transaction_id: params.holdTransactionId,
+      ...(params.amount !== undefined
+        ? { amount: typeof params.amount === 'bigint' ? params.amount.toString() : params.amount }
+        : {}),
       ...(params.currency !== undefined ? { currency: params.currency } : {}),
       ...(params.metadata !== undefined ? { metadata: params.metadata } : {}),
     };
@@ -377,6 +419,32 @@ export class WalletClient {
       method: 'POST',
       sessionToken,
       body: JSON.stringify(payload),
+      signed: true,
+    });
+  }
+
+  async transfer(sessionToken: string, params: TransferParams): Promise<TransferResponse> {
+    const payload = {
+      transaction_id: params.transactionId ?? crypto.randomUUID(),
+      destination_wallet_id: params.destinationWalletId,
+      amount: typeof params.amount === 'bigint' ? params.amount.toString() : params.amount,
+      ...(params.currency !== undefined ? { currency: params.currency } : {}),
+      ...(params.metadata !== undefined ? { metadata: params.metadata } : {}),
+    };
+
+    return this.request<TransferResponse>('/api/v1/wallet/transfer', {
+      method: 'POST',
+      sessionToken,
+      body: JSON.stringify(payload),
+      signed: true,
+    });
+  }
+
+  async retryWebhook(sessionToken: string, deliveryId: string): Promise<WebhookDeliveryResponse> {
+    return this.request<WebhookDeliveryResponse>(`/api/v1/wallet/webhooks/${deliveryId}/retry`, {
+      method: 'POST',
+      sessionToken,
+      body: JSON.stringify({}),
       signed: true,
     });
   }

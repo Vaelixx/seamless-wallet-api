@@ -2,7 +2,7 @@ export const openApiDocument: Record<string, unknown> = {
   openapi: '3.0.3',
   info: {
     title: 'Seamless Wallet API (Multi-Currency Unified Balance Layer)',
-    version: '1.0.0',
+    version: '1.1.0',
     description:
       'Headless multi-currency FinTech wallet ledger API with PostgreSQL SELECT ... FOR UPDATE locking, strict idempotency, two-phase holds, wallet freeze locks (423), sandbox isolation, CSV/JSON ledger export, signed webhooks, and AES-256-GCM encryption.',
   },
@@ -112,7 +112,7 @@ export const openApiDocument: Record<string, unknown> = {
           wallet_id: { type: 'string', format: 'uuid' },
           type: {
             type: 'string',
-            enum: ['DEBIT', 'CREDIT', 'ROLLBACK', 'HOLD', 'CAPTURE', 'RELEASE'],
+            enum: ['DEBIT', 'CREDIT', 'ROLLBACK', 'HOLD', 'CAPTURE', 'RELEASE', 'TRANSFER_OUT', 'TRANSFER_IN'],
           },
           status: { type: 'string', enum: ['COMPLETED', 'NO_OP'] },
           amount: { type: 'string', example: '2500' },
@@ -409,6 +409,80 @@ export const openApiDocument: Record<string, unknown> = {
             content: { 'application/json': { schema: { $ref: '#/components/schemas/TransactionEnvelope' } } },
           },
         },
+      },
+    },
+    '/api/v1/wallet/transfer': {
+      post: {
+        tags: ['Transfers'],
+        summary: 'Atomically transfer minor units to another wallet in the same currency (requires wallet:transfer)',
+        security: [{ BearerSession: [], AppIdHeader: [], HmacSignatureHeader: [], TimestampHeader: [] }],
+        responses: { '200': { description: 'Transfer completed or replayed idempotently' } },
+      },
+    },
+    '/api/v1/wallet/webhooks/{id}/retry': {
+      post: {
+        tags: ['Webhooks'],
+        summary: 'Replay a persisted webhook delivery record',
+        security: [{ BearerSession: [], AppIdHeader: [], HmacSignatureHeader: [], TimestampHeader: [] }],
+        responses: { '200': { description: 'Webhook delivery retried' } },
+      },
+    },
+    '/api/v1/sessions/revoke': {
+      post: {
+        tags: ['Sessions'],
+        summary: 'Revoke the active bearer session immediately',
+        security: [{ BearerSession: [], AppIdHeader: [], HmacSignatureHeader: [], TimestampHeader: [] }],
+        responses: { '200': { description: 'Session revoked' } },
+      },
+    },
+    '/api/v1/admin/apps': {
+      post: {
+        tags: ['Admin'],
+        summary: 'Create a partner app via Admin API',
+        security: [{ AdminKeyHeader: [] }],
+        responses: { '201': { description: 'App created' } },
+      },
+    },
+    '/api/v1/admin/apps/{appId}/rotate-secret': {
+      post: {
+        tags: ['Admin'],
+        summary: 'Rotate app HMAC secret with zero-downtime grace window',
+        security: [{ AdminKeyHeader: [] }],
+        responses: { '200': { description: 'Secret rotated' } },
+      },
+    },
+    '/api/v1/admin/wallets/{walletId}/status': {
+      post: {
+        tags: ['Admin'],
+        summary: 'Freeze or unfreeze a wallet',
+        security: [{ AdminKeyHeader: [] }],
+        responses: { '200': { description: 'Wallet status updated' } },
+      },
+    },
+    '/api/v1/admin/wallets/{walletId}/limits': {
+      post: {
+        tags: ['Admin'],
+        summary: 'Update per-wallet transaction and daily spending limits',
+        security: [{ AdminKeyHeader: [] }],
+        responses: { '200': { description: 'Wallet limits updated' } },
+      },
+    },
+    '/api/v1/admin/reconcile': {
+      post: {
+        tags: ['Admin'],
+        summary: 'Run full ledger reconciliation audit',
+        security: [{ AdminKeyHeader: [] }],
+        responses: { '200': { description: 'Reconciliation summary' } },
+      },
+    },
+    '/livez': {
+      get: { tags: ['System'], summary: 'Liveness probe', responses: { '200': { description: 'Alive' } } },
+    },
+    '/readyz': {
+      get: {
+        tags: ['System'],
+        summary: 'Readiness probe (503 on DB error or graceful shutdown)',
+        responses: { '200': { description: 'Ready' }, '503': { description: 'Not ready' } },
       },
     },
   },
